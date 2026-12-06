@@ -7,27 +7,30 @@
 //! the building: an export on a server, a path a producer writes into and
 //! an integrator reads out of. What is spoken here is NFS version 3 over
 //! ONC RPC on TCP (RFC 1813, RFC 5531) — the mount program for the root
-//! handle, then `CREATE`, `WRITE` and `COMMIT` to put a Stream on the
-//! export, `READDIR`, `LOOKUP`, `READ` and `REMOVE` to take what is there,
-//! with `AUTH_UNIX` credentials. A Receive Location mounts, lists and hands
-//! each file back unread, read a `READ` at a time as the runtime asks and
-//! removed only when its receive cycle accepted it ([`connection`]); a
-//! refused file is left where it lies and not received again while the
-//! length and modification time a `LOOKUP` gives it are unchanged. A Send
-//! Location mounts, creates, writes and commits each Message's file on the
-//! export, named as the file family names one (`transport::file_name`;
-//! ADR-0024, amendment 2026-12-02): the name it was received under, else
-//! its `name` pattern or the identifier.
-//! Either may instead accept clients directly through [`Session`], one
-//! client's worth of server over one export in memory. The mount program
+//! handle, then `CREATE`, `WRITE`, `COMMIT` and `RENAME` to put a Stream on
+//! the export, `READDIR`, `LOOKUP`, `READ` and `REMOVE` to take what is
+//! there, with `AUTH_UNIX` credentials. A Receive Location mounts, lists
+//! and hands each file back unread, read a `READ` at a time as the runtime
+//! asks and removed only when its receive cycle accepted it
+//! ([`connection`]); a refused file is left where it lies and not received
+//! again while the length and modification time a `LOOKUP` gives it are
+//! unchanged; a file a send is still writing is passed over. A Send
+//! Location writes and commits each Message's file beside its target and
+//! renames it into place once whole and kept ([`placing`]; ADR-0024,
+//! amendment 2026-12-05), named as the file family names one
+//! (`transport::file_name`; amendment 2026-12-02): the name it was received
+//! under, else its `name` pattern or the identifier.
+//! [`Session`] is one client's worth of server over one export in memory,
+//! the far end a test stands up (ADR-0051); no Location accepts clients
+//! through it. The mount program
 //! is spoken on the NFS port itself, which is where a server that answers
 //! both on one port has it and where this crate's own far end has it; the
 //! portmapper that would find a mount daemon elsewhere is not spoken.
 //!
 //! NFS has artifacts and no locking — the lock manager is another program
 //! — so [`Transport::claims`] answers [`NoNativeClaim`], ADR-0024 clause
-//! 5: a producer writes to a temporary name and renames, or a Location
-//! waits for a listing to stop changing.
+//! 5: a producer writes to a temporary name and renames, as this crate's
+//! Send Location does, or a Location waits for a listing to stop changing.
 //!
 //! The origin URI carries what the server knew: `nfs://server/export/name`.
 //! A Send Location names the empty target, its server and export; a test or
@@ -46,6 +49,8 @@ pub mod connection;
 pub mod declaration;
 #[cfg(feature = "default")]
 pub mod mount;
+#[cfg(feature = "default")]
+pub mod placing;
 #[cfg(feature = "default")]
 pub mod procedure;
 #[cfg(feature = "default")]
@@ -77,6 +82,8 @@ pub use rpc::Unix;
 #[cfg(feature = "default")]
 pub use session::{Event, Session};
 #[cfg(feature = "default")]
+use transport::claim::{Claimant, may_arrive};
+#[cfg(feature = "default")]
 use transport::error::{Result, protocol_error};
 #[cfg(feature = "default")]
 use transport::file_name::Naming;
@@ -88,7 +95,8 @@ use transport::loopback::{FarEnd, LOOPBACK_TIMEOUT, Loopback};
 use transport::{ArrivalIdentity, arrival_identity::file_owner, socket, taken::Taken};
 #[cfg(feature = "default")]
 use transport::{
-    Arrived, Configured, Directions, NoNativeClaim, Pool, Refused, ResourceClaim, Transport,
+    Arrived, Configured, Directions, NoNativeClaim, NodeStart, Pool, Refused, ResourceClaim,
+    Transport,
 };
 #[cfg(feature = "default")]
 use xcore::settings::{Read, Settings};
@@ -106,6 +114,9 @@ pub struct NfsTransport {
     export: String,
     /// How a send names the file it writes: its Location's `name` pattern.
     naming: Naming,
+    /// Who a send's file beside its target names: the node once it is
+    /// given one ([`Configured::on_node`]), this process before.
+    claimant: Claimant,
     credentials: Unix,
     delete_after_retrieve: bool,
     timeout: Option<Duration>,
@@ -129,6 +140,7 @@ impl NfsTransport {
             server: server.into(),
             export: export.into(),
             naming: Naming::default(),
+            claimant: Claimant::process(),
             credentials: Unix::default(),
             delete_after_retrieve: DELETE_AFTER_RETRIEVE,
             timeout: None,
@@ -218,7 +230,8 @@ impl Transport for NfsTransport {
         transport::Waiting::Polled("a receive lists the export and returns")
     }
 
-    /// Every file on the export, listed on the connection kept for the
+    /// Every file on the export but one a send is still writing beside its
+    /// target ([`may_arrive`]), listed on the connection kept for the
     /// server — the export mounted on the first receive — and handed back
     /// unread: each body looks the file up on its first read and reads it a
     /// `READ` at a time as the runtime asks; `Accepted` removes it
@@ -234,7 +247,8 @@ impl Transport for NfsTransport {
             |connection| {
                 let (root, names) = connection.with(|client| {
                     let root = client.root(&self.export)?;
-                    let names = client.list(&root)?;
+                    let mut names = client.list(&root)?;
+                    names.retain(|name| may_arrive(name));
                     let names = self.refused.sift(
                         names,
                         |name| name,
@@ -272,10 +286,10 @@ impl Transport for NfsTransport {
         transport::Sending::Streamed("each WRITE carries the next piece of the body as it is read")
     }
 
-    /// Create, write and commit the file on the connection kept for the
-    /// server, the export mounted on it once, named as the Message says
-    /// ([`Naming::placed`]); the name a test or a tool gave, where it sent
-    /// bytes it holds. The mount is not given back per file: `UMNT` only
+    /// The file put in place on the connection kept for the server, the
+    /// export mounted on it once ([`Client::place`]), named as the Message
+    /// says ([`Naming::placed`]) or as a test or a tool sending bytes it
+    /// holds named it. The mount is not given back per file: `UMNT` only
     /// tells the server's list of mounts, and the connection keeps using it.
     fn send_from(&self, target: &str, outgoing: transport::Outgoing<'_>) -> Result<()> {
         let (server, export, path) = self.resolve(target)?;
@@ -286,13 +300,13 @@ impl Transport for NfsTransport {
             server,
             || Client::connect(server, self.credentials.clone(), self.timeout).map(Connection::new),
             |connection| {
-                connection.with(|client| {
-                    let root = client.root(&export)?;
-                    let file = client.create(&root, &name)?;
-                    client.write_all(&file, &outgoing)
-                })
+                connection.with(|client| client.place(&export, &self.claimant, &name, &outgoing))
             },
         )
+    }
+
+    fn holds_back(&self) -> Option<&'static str> {
+        Some("the file is written beside its target and renamed into place once kept")
     }
 
     fn claims(&self) -> Option<&dyn ResourceClaim> {
@@ -335,6 +349,13 @@ impl Configured for NfsTransport {
         }
         transport.naming = Naming::read(settings);
         Ok(transport)
+    }
+
+    /// The node a send's file beside its target names, as the file family
+    /// names it (`transport::claim::Claimant::of`).
+    fn on_node(mut self, node: &NodeStart) -> Result<Self> {
+        self.claimant = Claimant::of(node);
+        Ok(self)
     }
 }
 

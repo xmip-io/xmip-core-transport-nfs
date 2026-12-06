@@ -26,6 +26,8 @@ pub const WRITE: u32 = 7;
 pub const CREATE: u32 = 8;
 /// `NFSPROC3_REMOVE`.
 pub const REMOVE: u32 = 12;
+/// `NFSPROC3_RENAME`.
+pub const RENAME: u32 = 14;
 /// `NFSPROC3_READDIR`.
 pub const READDIR: u32 = 16;
 /// `NFSPROC3_COMMIT`.
@@ -81,6 +83,7 @@ pub fn put_failure(status: u32, procedure: u32) -> Vec<u8> {
     out.u32_be(status);
     let bools = match procedure {
         WRITE | CREATE | REMOVE | COMMIT => 2,
+        RENAME => 4,
         _ => 1,
     };
     for _ in 0..bools {
@@ -89,8 +92,8 @@ pub fn put_failure(status: u32, procedure: u32) -> Vec<u8> {
     out
 }
 
-/// `diropargs3`: a directory and a name in it — `LOOKUP`, `REMOVE` and
-/// the `where` of `CREATE`.
+/// `diropargs3`: a directory and a name in it — `LOOKUP`, `REMOVE`, the
+/// `where` of `CREATE` and each side of `RENAME`.
 #[must_use]
 pub fn dir_args(dir: &Handle, name: &str) -> Vec<u8> {
     let mut out = Vec::new();
@@ -290,7 +293,39 @@ pub fn remove_ok() -> Vec<u8> {
     out
 }
 
-/// That a `COMMIT` or `REMOVE` succeeded.
+/// `RENAME` arguments: `from` in `dir` renamed to `to` in it.
+#[must_use]
+pub fn rename_args(dir: &Handle, from: &str, to: &str) -> Vec<u8> {
+    let mut out = dir_args(dir, from);
+    out.extend_from_slice(&dir_args(dir, to));
+    out
+}
+
+/// The name a `RENAME` renames and the name it renames it to, each in the
+/// one directory there is.
+///
+/// # Errors
+/// Where the arguments are cut short.
+pub fn take_rename_args(arguments: &[u8]) -> Result<(String, String)> {
+    let mut reader = Cursor::new(arguments);
+    Handle::take(&mut reader)?;
+    let from = reader.string()?;
+    Handle::take(&mut reader)?;
+    Ok((from, reader.string()?))
+}
+
+/// A successful `RENAME` result: both directories' `wcc_data`, empty.
+#[must_use]
+pub fn rename_ok() -> Vec<u8> {
+    let mut out = Vec::new();
+    out.u32_be(OK);
+    for _ in 0..4 {
+        out.bool(false);
+    }
+    out
+}
+
+/// That a `COMMIT`, `REMOVE` or `RENAME` succeeded.
 ///
 /// # Errors
 /// Where it did not.
@@ -437,5 +472,23 @@ mod tests {
         );
         assert_eq!(put_failure(STALE, READ).len(), 8);
         assert_eq!(put_failure(STALE, WRITE).len(), 12);
+    }
+
+    /// A rename carries both names, and its result both directories'
+    /// `wcc_data`, a failure's as well as a success's.
+    #[test]
+    fn a_rename_reads_back_and_its_result_says_whether_it_held() {
+        let dir = Handle(vec![0]);
+        let to = "1.edi".to_string();
+        let args = rename_args(&dir, "1.edi.xmip-sending.x.0.1", &to);
+        assert_eq!(
+            take_rename_args(&args).expect("names"),
+            ("1.edi.xmip-sending.x.0.1".to_string(), to)
+        );
+        take_done(&rename_ok(), "renaming").expect("renamed");
+        assert_eq!(rename_ok().len(), 20);
+        let refused = take_done(&put_failure(NOENT, RENAME), "renaming").expect_err("gone");
+        assert!(refused.message.contains("renaming"), "{refused}");
+        assert_eq!(put_failure(NOENT, RENAME).len(), 20);
     }
 }

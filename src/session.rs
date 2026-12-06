@@ -3,11 +3,14 @@
 //!
 //! Not an NFS server. One session serves one client over one export kept
 //! in memory: the mount program and the NFS program on the one port, a
-//! root handle and a handle per file, and the seven procedures a Stream
-//! takes. A file is handed up as a Stream when the client commits it —
-//! the one call that says the writer is done — and served back to reads
-//! and listings until it is removed; a `LOOKUP` answers with its length
-//! and when it was last written. Credentials are taken as they come.
+//! root handle and a handle per file (`session/handles.rs`), and the eight
+//! procedures a Stream takes. A file is handed up as a Stream when the
+//! client commits it — the one call that says the writer is done — and a
+//! sent file written beside its target as it is renamed into place, never
+//! under the name it was written and committed as (`crate::placing`;
+//! ADR-0024, amendment 2026-12-05). A file is served back to reads and
+//! listings until it is removed; a `LOOKUP` answers with its length and
+//! when it was last written. Credentials are taken as they come.
 
 use std::collections::BTreeMap;
 use std::io::BufReader;
@@ -15,6 +18,7 @@ use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::time::Duration;
 
 use net::MAX_BODY;
+use transport::claim::{is_unfinished, may_arrive};
 use transport::error::Result;
 use transport::socket;
 use transport::taken::Taken;
@@ -26,6 +30,10 @@ use crate::procedure::{self, Handle};
 use crate::rpc::{self, Call, Outcome, Reply};
 use crate::status;
 
+mod handles;
+
+use handles::{Handles, ROOT};
+
 /// What the client did, as [`Session::next_event`] reports it.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Event {
@@ -35,7 +43,8 @@ pub enum Event {
     Created(String),
     /// The client wrote this many bytes at this offset of this name.
     Written(String, u64, usize),
-    /// The client committed a file; here is the Stream.
+    /// A file arrived whole: the client committed one under a name that may
+    /// arrive, or renamed a sent file into place; here is the Stream.
     Committed(Taken),
     /// The client read this name.
     Read(String),
@@ -47,9 +56,6 @@ pub enum Event {
     Unmounted,
 }
 
-/// The root of the export: one byte no file's name is.
-const ROOT: &[u8] = &[0];
-
 pub struct Session {
     reader: BufReader<TcpStream>,
     writer: TcpStream,
@@ -58,6 +64,8 @@ pub struct Session {
     files: BTreeMap<String, Vec<u8>>,
     /// When each file was last written, which a `LOOKUP` gives.
     written: Written,
+    /// The handle each file was given.
+    handles: Handles,
 }
 
 impl Session {
@@ -75,6 +83,7 @@ impl Session {
             export: export.to_string(),
             files: BTreeMap::new(),
             written: Written::default(),
+            handles: Handles::default(),
         })
     }
 
@@ -171,7 +180,7 @@ impl Session {
                         length: bytes.len() as u64,
                         modified: self.written.at(&name),
                     };
-                    let found = handle(&name);
+                    let found = self.handles.of(&name);
                     (
                         procedure::handle_ok(&found, procedure::LOOKUP, Some(stamp)),
                         None,
@@ -187,7 +196,8 @@ impl Session {
                 let (_, name) = procedure::take_dir_args(arguments)?;
                 self.files.insert(name.clone(), Vec::new());
                 self.written.touch(&name);
-                let results = procedure::handle_ok(&handle(&name), procedure::CREATE, None);
+                let created = self.handles.of(&name);
+                let results = procedure::handle_ok(&created, procedure::CREATE, None);
                 (results, Some(Event::Created(name)))
             }
             procedure::WRITE => {
@@ -207,9 +217,14 @@ impl Session {
                 let names: Vec<String> = self.files.keys().cloned().collect();
                 (procedure::readdir_ok(&names), Some(Event::Listed))
             }
+            procedure::RENAME => {
+                let (from, to) = procedure::take_rename_args(arguments)?;
+                self.rename(&from, &to)
+            }
             procedure::REMOVE => {
                 let (_, name) = procedure::take_dir_args(arguments)?;
                 self.written.forget(&name);
+                self.handles.forget(&name);
                 if self.files.remove(&name).is_some() {
                     (procedure::remove_ok(), Some(Event::Removed(name)))
                 } else {
@@ -225,7 +240,7 @@ impl Session {
     }
 
     fn write(&mut self, file: &Handle, offset: u64, data: &[u8]) -> (Vec<u8>, Option<Event>) {
-        let name = name_of(file);
+        let name = self.handles.name(file).unwrap_or_default();
         let Some(bytes) = self.files.get_mut(&name) else {
             return (
                 procedure::put_failure(status::STALE, procedure::WRITE),
@@ -248,25 +263,42 @@ impl Session {
         )
     }
 
+    /// `COMMIT`: the file handed up where its name may arrive, never a sent
+    /// file under the name it is written as beside its target.
     fn commit(&self, file: &Handle) -> (Vec<u8>, Option<Event>) {
-        let name = name_of(file);
-        match self.files.get(&name) {
-            Some(bytes) => {
-                let origin = format!("nfs://{}{}/{name}", self.peer, self.export);
-                (
-                    procedure::commit_ok(VERIFIER),
-                    Some(Event::Committed(Taken::new(origin, bytes.clone()))),
-                )
-            }
-            None => (
-                procedure::put_failure(status::STALE, procedure::COMMIT),
-                None,
-            ),
+        let name = self.handles.name(file).unwrap_or_default();
+        if !self.files.contains_key(&name) {
+            let stale = procedure::put_failure(status::STALE, procedure::COMMIT);
+            return (stale, None);
         }
+        let arrived = may_arrive(&name).then(|| self.arrived(&name));
+        (procedure::commit_ok(VERIFIER), arrived)
+    }
+
+    /// `RENAME`: `from` renamed to `to`, replacing a file lying there, as
+    /// RFC 1813 has it; a sent file renamed into place handed up.
+    fn rename(&mut self, from: &str, to: &str) -> (Vec<u8>, Option<Event>) {
+        let Some(bytes) = self.files.remove(from) else {
+            let gone = procedure::put_failure(status::NOENT, procedure::RENAME);
+            return (gone, None);
+        };
+        self.files.insert(to.to_string(), bytes);
+        self.written.forget(from);
+        self.written.touch(to);
+        self.handles.renamed(from, to);
+        let arrived = (is_unfinished(from) && may_arrive(to)).then(|| self.arrived(to));
+        (procedure::rename_ok(), arrived)
+    }
+
+    /// The file `name` as it arrived.
+    fn arrived(&self, name: &str) -> Event {
+        let bytes = self.files.get(name).cloned().unwrap_or_default();
+        let origin = format!("nfs://{}{}/{name}", self.peer, self.export);
+        Event::Committed(Taken::new(origin, bytes))
     }
 
     fn read(&self, file: &Handle, offset: u64, count: u32) -> (Vec<u8>, Option<Event>) {
-        let name = name_of(file);
+        let name = self.handles.name(file).unwrap_or_default();
         let Some(bytes) = self.files.get(&name) else {
             return (procedure::put_failure(status::STALE, procedure::READ), None);
         };
@@ -285,17 +317,3 @@ impl Session {
 /// What every write and commit here is verified with: one server, one
 /// incarnation.
 const VERIFIER: [u8; 8] = *b"xmip-nfs";
-
-/// A file's handle: its name.
-fn handle(name: &str) -> Handle {
-    Handle(name.as_bytes().to_vec())
-}
-
-/// The name a handle is; the root's is empty.
-fn name_of(handle: &Handle) -> String {
-    if handle.0 == ROOT {
-        String::new()
-    } else {
-        String::from_utf8_lossy(&handle.0).into_owned()
-    }
-}

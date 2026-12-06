@@ -1,7 +1,7 @@
 //! Xmip's side of one connection to an NFS server: mount an export, look
-//! up, create, write, commit, read, list and remove — each one RPC call
-//! and its reply, on one TCP connection that carries the mount program
-//! and the NFS program alike.
+//! up, create, write, commit, read, list, rename and remove — each one RPC
+//! call and its reply, on one TCP connection that carries the mount
+//! program and the NFS program alike.
 //!
 //! A server that keeps its mount daemon on another port answers the `MNT`
 //! with a program-unavailable, and this client says so; the portmapper
@@ -182,6 +182,16 @@ impl Client {
     pub fn remove(&mut self, dir: &Handle, name: &str) -> Result<()> {
         let results = self.nfs_call(procedure::REMOVE, procedure::dir_args(dir, name))?;
         procedure::take_done(&results, "removing")
+    }
+
+    /// `from` in `dir` renamed to `to`, replacing a file lying there, as
+    /// `RENAME` does.
+    ///
+    /// # Errors
+    /// Where there is no such name or the server refused.
+    pub fn rename(&mut self, dir: &Handle, from: &str, to: &str) -> Result<()> {
+        let results = self.nfs_call(procedure::RENAME, procedure::rename_args(dir, from, to))?;
+        procedure::take_done(&results, "renaming")
     }
 
     fn nfs_call(&mut self, procedure: u32, arguments: Vec<u8>) -> Result<Vec<u8>> {
