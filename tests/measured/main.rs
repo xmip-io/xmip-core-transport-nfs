@@ -12,6 +12,11 @@
 //! - a thousand receives on one mounted connection take a millisecond each
 //!   at most beyond their wakes, round by round beside a plain wake, the
 //!   fastest of five (`xcore::latency::Rounds`).
+#![expect(
+    clippy::expect_used,
+    clippy::unwrap_in_result,
+    reason = "a test program: a step that fails is the test's failure, said where it failed"
+)]
 
 use std::time::{Duration, Instant};
 

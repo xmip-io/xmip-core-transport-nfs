@@ -12,7 +12,7 @@ pub const NOENT: u32 = 2;
 /// `NFS3ERR_ACCES`: not permitted.
 pub const ACCES: u32 = 13;
 /// `NFS3ERR_FBIG`: too big a file.
-const FBIG: u32 = 27;
+pub const FBIG: u32 = 27;
 /// `NFS3ERR_STALE`: a handle to something gone.
 pub const STALE: u32 = 70;
 /// `NFS3ERR_JUKEBOX`: not now, later.
@@ -60,6 +60,8 @@ pub fn expect_ok(reader: &mut Cursor<'_>, what: &str) -> Result<()> {
 
 #[cfg(test)]
 mod tests {
+    use std::assert_matches;
+
     use super::*;
 
     #[test]
@@ -73,6 +75,6 @@ mod tests {
         assert!(status_error("writing", JUKEBOX).retryable);
         assert!(status_error("x", 999).message.ends_with("an error"));
         expect_ok(&mut Cursor::new(&[0, 0, 0, 0]), "ok").expect("ok");
-        assert!(expect_ok(&mut Cursor::new(&[0, 0, 0, 13]), "no").is_err());
+        assert_matches!(expect_ok(&mut Cursor::new(&[0, 0, 0, 13]), "no"), Err(_));
     }
 }

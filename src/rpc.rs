@@ -1,8 +1,8 @@
 //! ONC RPC version 2 (RFC 5531) as it goes over TCP: a record of fragments
 //! each marked with its length and whether it is the last, a call naming a
-//! program, a version and a procedure with the caller's credentials, and
-//! the reply that accepts or denies it. `AUTH_UNIX` is the credential a
-//! mount presents — a machine name, a user and a group — and what this
+//! program, a version and a procedure with who the caller says it is, and
+//! the reply that accepts or denies it. `AUTH_UNIX` is the flavor a mount
+//! presents — a machine name, a user and a group, no secret — and what this
 //! crate presents; the verifier is `AUTH_NULL` both ways.
 
 use std::io::{Read, Write};
@@ -32,7 +32,7 @@ const AUTH_NULL: u32 = 0;
 const AUTH_UNIX: u32 = 1;
 const LAST_FRAGMENT: u32 = 0x8000_0000;
 
-/// `AUTH_UNIX` credentials: who the caller says it is.
+/// `AUTH_UNIX`: who the caller says it is.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Unix {
     pub machine: String,
@@ -58,17 +58,17 @@ pub struct Call {
     pub program: u32,
     pub version: u32,
     pub procedure: u32,
-    /// The caller's credentials where they were `AUTH_UNIX`.
-    pub credentials: Option<Unix>,
+    /// Who the caller said it is, where it said so as `AUTH_UNIX`.
+    pub caller: Option<Unix>,
     pub arguments: Vec<u8>,
 }
 
 impl Call {
-    /// The call message, `credentials` as `AUTH_UNIX` and the verifier
+    /// The call message, `caller` as `AUTH_UNIX` and the verifier
     /// `AUTH_NULL`.
     #[must_use]
-    pub fn to_bytes(&self, credentials: &Unix) -> Vec<u8> {
-        let mut out = Vec::with_capacity(64 + self.arguments.len());
+    pub fn to_bytes(&self, caller: &Unix) -> Vec<u8> {
+        let mut out = Vec::with_capacity(self.arguments.len().saturating_add(64));
         out.u32_be(self.xid);
         out.u32_be(CALL);
         out.u32_be(RPC_VERSION);
@@ -77,9 +77,9 @@ impl Call {
         out.u32_be(self.procedure);
         let mut body = Vec::new();
         body.u32_be(0);
-        body.string(&credentials.machine);
-        body.u32_be(credentials.uid);
-        body.u32_be(credentials.gid);
+        body.string(&caller.machine);
+        body.u32_be(caller.uid);
+        body.u32_be(caller.gid);
         body.u32_be(0);
         out.u32_be(AUTH_UNIX);
         out.opaque(&body);
@@ -107,9 +107,10 @@ impl Call {
         let procedure = reader.u32_be()?;
         let flavor = reader.u32_be()?;
         let body = reader.opaque()?;
-        let credentials = if flavor == AUTH_UNIX {
+        let caller = if flavor == AUTH_UNIX {
             let mut unix = Cursor::new(body);
-            unix.u32_be()?;
+            // The stamp.
+            unix.skip(4)?;
             Some(Unix {
                 machine: unix.string()?,
                 uid: unix.u32_be()?,
@@ -125,7 +126,7 @@ impl Call {
             program,
             version,
             procedure,
-            credentials,
+            caller,
             arguments: reader.remaining().to_vec(),
         })
     }
@@ -188,7 +189,7 @@ impl Reply {
             MSG_DENIED => {
                 let reason = match reader.u32_be()? {
                     0 => "the server speaks another RPC version".to_string(),
-                    _ => format!("the credentials were refused, status {}", reader.u32_be()?),
+                    _ => format!("the caller was refused, status {}", reader.u32_be()?),
                 };
                 return Err(TransportError::permanent(format!(
                     "the call was denied: {reason}"
@@ -244,7 +245,7 @@ pub fn write_record(writer: &mut impl Write, message: &[u8]) -> Result<()> {
         .ok()
         .filter(|length| *length < LAST_FRAGMENT)
         .ok_or_else(|| protocol_error("a record longer than a fragment can say"))?;
-    let mut record = Vec::with_capacity(4 + message.len());
+    let mut record = Vec::with_capacity(message.len().saturating_add(4));
     record.extend_from_slice(&(length | LAST_FRAGMENT).to_be_bytes());
     record.extend_from_slice(message);
     writer
@@ -269,15 +270,15 @@ pub fn read_record(reader: &mut impl Read, max: usize) -> Result<Option<Vec<u8>>
         };
         let mark = u32::from_be_bytes(mark);
         let length = (mark & !LAST_FRAGMENT) as usize;
-        if length > max.saturating_sub(record.len()) {
+        let start = record.len();
+        let Some(end) = start.checked_add(length).filter(|end| *end <= max) else {
             return Err(protocol_error(format!(
                 "a record over the {max} bytes read here"
             )));
-        }
-        let start = record.len();
-        record.resize(start + length, 0);
+        };
+        record.resize(end, 0);
         reader
-            .read_exact(&mut record[start..])
+            .read_exact(record.get_mut(start..).unwrap_or_default())
             .map_err(|e| classify("reading a fragment", &e))?;
         if mark & LAST_FRAGMENT != 0 {
             return Ok(Some(record));
@@ -286,31 +287,32 @@ pub fn read_record(reader: &mut impl Read, max: usize) -> Result<Option<Vec<u8>>
 }
 
 #[cfg(test)]
+#[expect(
+    clippy::indexing_slicing,
+    reason = "a test indexes what it built: a panic there is the test's failure"
+)]
 mod tests {
+    use std::assert_matches;
+
     use super::*;
 
     #[test]
-    fn a_call_carries_its_unix_credentials_and_reads_back() {
+    fn a_call_carries_its_unix_caller_and_reads_back() {
         let call = Call {
             xid: 9,
             program: NFS_PROGRAM,
             version: NFS_VERSION,
             procedure: 6,
-            credentials: Some(Unix::default()),
+            caller: Some(Unix::default()),
             arguments: vec![1, 2, 3, 4],
         };
         let bytes = call.to_bytes(&Unix::default());
         assert_eq!(Call::from_bytes(&bytes).expect("call"), call);
-        assert!(
-            Call::from_bytes(
-                &Reply {
-                    xid: 9,
-                    outcome: Outcome::Success(vec![])
-                }
-                .to_bytes()
-            )
-            .is_err()
-        );
+        let reply = Reply {
+            xid: 9,
+            outcome: Outcome::Success(vec![]),
+        };
+        assert_matches!(Call::from_bytes(&reply.to_bytes()), Err(_));
     }
 
     #[test]
@@ -356,10 +358,10 @@ mod tests {
             Some(b"abcde".to_vec())
         );
         assert_eq!(read_record(&mut cursor, 64).expect("closed"), None);
-        assert!(read_record(&mut &wire[..], 4).is_err(), "over the maximum");
+        assert_matches!(read_record(&mut &wire[..], 4), Err(_), "over the maximum");
         let mut out = Vec::new();
         write_record(&mut out, b"xy").expect("written");
         assert_eq!(out, [0x80, 0, 0, 2, b'x', b'y']);
-        assert!(read_record(&mut &out[..5], 64).is_err(), "cut mid-fragment");
+        assert_matches!(read_record(&mut &out[..5], 64), Err(_), "cut mid-fragment");
     }
 }

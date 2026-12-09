@@ -44,8 +44,12 @@ impl<'a> Xdr<'a> for Cursor<'a> {
     }
 
     fn fixed(&mut self, count: usize) -> Result<&'a [u8]> {
+        // A count past the address space is past the buffer: `take`
+        // refuses it, and moves nothing.
         let padded = count.saturating_add(padding(count));
-        Ok(&self.take(padded)?[..count])
+        let taken = self.take(padded)?;
+        // `taken` is the count and its pad, so its first `count` are there.
+        Ok(taken.get(..count).unwrap_or(taken))
     }
 
     fn opaque(&mut self) -> Result<&'a [u8]> {
@@ -84,6 +88,9 @@ impl XdrWrite for Vec<u8> {
         self
     }
 
+    /// A count past `u32` is never sent: it is said as `u32::MAX` here, and
+    /// [`crate::rpc::write_record`] refuses the record that would carry it,
+    /// any of 2^31 bytes or more.
     fn opaque(&mut self, bytes: &[u8]) -> &mut Self {
         self.u32_be(u32::try_from(bytes.len()).unwrap_or(u32::MAX))
             .fixed(bytes)
@@ -94,13 +101,16 @@ impl XdrWrite for Vec<u8> {
     }
 }
 
-/// The bytes that pad `count` to a multiple of four.
+/// The bytes that pad `count` to a multiple of four: minus `count`, modulo
+/// four, so nothing is subtracted that could go below zero.
 const fn padding(count: usize) -> usize {
-    (4 - count % 4) % 4
+    count.wrapping_neg() & 3
 }
 
 #[cfg(test)]
 mod tests {
+    use std::assert_matches;
+
     use super::*;
 
     #[test]
@@ -130,15 +140,17 @@ mod tests {
         let error = transport::TransportError::from(reader.opaque().expect_err("cut short"));
         assert!(!error.retryable);
         assert!(error.message.contains("runs past"), "{error}");
-        assert!(Cursor::new(&[0, 0]).u32_be().is_err());
+        assert_matches!(Cursor::new(&[0, 0]).u32_be(), Err(_));
         assert_eq!(padding(0), 0);
         assert_eq!(padding(5), 3);
+        assert_eq!(padding(8), 0);
+        assert_eq!(padding(usize::MAX), 1);
     }
 
     #[test]
     fn a_missing_pad_is_refused_and_moves_nothing() {
         let mut reader = Cursor::new(&[1, 2, 3]);
-        assert!(reader.fixed(3).is_err(), "three bytes with no pad");
+        assert_matches!(reader.fixed(3), Err(_), "three bytes with no pad");
         assert_eq!(reader.position(), 0);
         assert_eq!(
             Cursor::new(&[1, 2, 3, 0]).fixed(3).expect("padded"),

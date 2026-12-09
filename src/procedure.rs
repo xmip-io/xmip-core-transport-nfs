@@ -180,9 +180,10 @@ pub fn take_read_args(arguments: &[u8]) -> Result<(Handle, u64, u32)> {
 }
 
 /// A successful `READ` result: the bytes, and whether the file ends there.
+/// The count is the opaque's own, past `u32` never sent ([`XdrWrite`]).
 #[must_use]
 pub fn read_ok(data: &[u8], eof: bool) -> Vec<u8> {
-    let mut out = Vec::with_capacity(data.len() + 24);
+    let mut out = Vec::with_capacity(data.len().saturating_add(24));
     out.u32_be(OK);
     put_no_attributes(&mut out);
     out.u32_be(u32::try_from(data.len()).unwrap_or(u32::MAX));
@@ -204,10 +205,11 @@ pub fn take_read(results: &[u8]) -> Result<(Vec<u8>, bool)> {
     Ok((reader.opaque()?.to_vec(), eof))
 }
 
-/// `WRITE` arguments: `data` at `offset`, `FILE_SYNC`.
+/// `WRITE` arguments: `data` at `offset`, `FILE_SYNC`. The count is the
+/// opaque's own, past `u32` never sent ([`XdrWrite`]).
 #[must_use]
 pub fn write_args(file: &Handle, offset: u64, data: &[u8]) -> Vec<u8> {
-    let mut out = Vec::with_capacity(data.len() + 32);
+    let mut out = Vec::with_capacity(data.len().saturating_add(32));
     file.put(&mut out);
     out.u64_be(offset);
     out.u32_be(u32::try_from(data.len()).unwrap_or(u32::MAX));
@@ -216,17 +218,18 @@ pub fn write_args(file: &Handle, offset: u64, data: &[u8]) -> Vec<u8> {
     out
 }
 
-/// The file, offset and bytes a `WRITE` carries.
+/// The file, offset and bytes a `WRITE` carries, the bytes borrowed from
+/// `arguments`.
 ///
 /// # Errors
 /// Where the arguments are cut short.
-pub fn take_write_args(arguments: &[u8]) -> Result<(Handle, u64, Vec<u8>)> {
+pub fn take_write_args(arguments: &[u8]) -> Result<(Handle, u64, &[u8])> {
     let mut reader = Cursor::new(arguments);
     let file = Handle::take(&mut reader)?;
     let offset = reader.u64_be()?;
-    reader.u32_be()?;
-    reader.u32_be()?;
-    Ok((file, offset, reader.opaque()?.to_vec()))
+    // The count, which the opaque says again, and how stable the write is.
+    reader.skip(8)?;
+    Ok((file, offset, reader.opaque()?))
 }
 
 /// A successful `WRITE` result: `count` bytes, `FILE_SYNC`, this server's
@@ -354,16 +357,17 @@ pub fn take_readdir_args(arguments: &[u8]) -> Result<Handle> {
 
 /// A successful `READDIR` result listing every name, the whole directory.
 #[must_use]
-pub fn readdir_ok(names: &[String]) -> Vec<u8> {
+pub fn readdir_ok<'n>(names: impl IntoIterator<Item = &'n str>) -> Vec<u8> {
     let mut out = Vec::new();
     out.u32_be(OK);
     put_no_attributes(&mut out);
     out.fixed(&[0; 8]);
-    for (index, name) in names.iter().enumerate() {
+    // Each entry's file id, then its cookie: the first entry's are 2 and 1.
+    for ((fileid, cookie), name) in (2u64..).zip(1u64..).zip(names) {
         out.bool(true);
-        out.u64_be(index as u64 + 2);
+        out.u64_be(fileid);
         out.string(name);
-        out.u64_be(index as u64 + 1);
+        out.u64_be(cookie);
     }
     out.bool(false);
     out.bool(true);
@@ -396,6 +400,8 @@ pub fn take_readdir(results: &[u8]) -> Result<Vec<String>> {
 
 #[cfg(test)]
 mod tests {
+    use std::assert_matches;
+
     use super::*;
     use crate::status::{JUKEBOX, NOENT, STALE};
 
@@ -439,7 +445,7 @@ mod tests {
         );
         assert_eq!(
             take_write_args(&write_args(&file, 4, b"xy")).expect("write"),
-            (file.clone(), 4, b"xy".to_vec())
+            (file.clone(), 4, &b"xy"[..])
         );
         assert_eq!(take_write(&write_ok(2, [7; 8])).expect("count"), 2);
         assert_eq!(take_commit_args(&commit_args(&file)).expect("commit"), file);
@@ -449,9 +455,8 @@ mod tests {
             take_readdir_args(&readdir_args(&dir, 4096)).expect("dir"),
             dir
         );
-        let names = vec![".".to_string(), "b".to_string(), "a".to_string()];
         assert_eq!(
-            take_readdir(&readdir_ok(&names)).expect("names"),
+            take_readdir(&readdir_ok([".", "b", "a"])).expect("names"),
             ["b", "a"]
         );
     }
@@ -466,8 +471,9 @@ mod tests {
                 .expect_err("later")
                 .retryable
         );
-        assert!(
-            take_handle(&[0, 0, 0, 0, 0, 0, 0, 0], CREATE).is_err(),
+        assert_matches!(
+            take_handle(&[0, 0, 0, 0, 0, 0, 0, 0], CREATE),
+            Err(_),
             "no handle"
         );
         assert_eq!(put_failure(STALE, READ).len(), 8);
