@@ -26,7 +26,7 @@ use crate::procedure::Handle;
 
 /// A connection to one server, its exports mounted once, kept by the pool
 /// and shared with the arrivals of the receive that listed on it.
-#[derive(Clone)]
+#[derive(Clone, Debug)]
 pub struct Connection(Arc<Mutex<Client>>);
 
 impl Connection {

@@ -56,6 +56,8 @@ pub enum Event {
     Unmounted,
 }
 
+/// One client's connection to the export kept in memory.
+#[derive(Debug)]
 pub struct Session {
     reader: BufReader<TcpStream>,
     writer: TcpStream,
@@ -248,15 +250,18 @@ impl Session {
             );
         };
         let start = usize::try_from(offset).unwrap_or(usize::MAX);
-        if start.saturating_add(data.len()) > MAX_BODY {
+        // Past what is held in memory, or more than a count says: too big.
+        let Some(count) = u32::try_from(data.len())
+            .ok()
+            .filter(|_| start.saturating_add(data.len()) <= MAX_BODY)
+        else {
             return (procedure::put_failure(27, procedure::WRITE), None);
-        }
+        };
         if bytes.len() < start + data.len() {
             bytes.resize(start + data.len(), 0);
         }
         bytes[start..start + data.len()].copy_from_slice(data);
         self.written.touch(&name);
-        let count = u32::try_from(data.len()).unwrap_or(u32::MAX);
         (
             procedure::write_ok(count, VERIFIER),
             Some(Event::Written(name, offset, data.len())),

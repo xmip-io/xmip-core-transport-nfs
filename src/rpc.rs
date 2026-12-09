@@ -269,7 +269,7 @@ pub fn read_record(reader: &mut impl Read, max: usize) -> Result<Option<Vec<u8>>
         };
         let mark = u32::from_be_bytes(mark);
         let length = (mark & !LAST_FRAGMENT) as usize;
-        if record.len() + length > max {
+        if length > max.saturating_sub(record.len()) {
             return Err(protocol_error(format!(
                 "a record over the {max} bytes read here"
             )));

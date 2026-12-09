@@ -83,7 +83,7 @@ pub fn take(reader: &mut Cursor<'_>) -> Result<Option<(Stamp, Owner)>> {
 /// When each file on a far end's export was last written, each write
 /// after the one before it, so a file written again lists as changed
 /// however soon.
-#[derive(Default)]
+#[derive(Debug, Default)]
 pub struct Written {
     at: BTreeMap<String, (u32, u32)>,
     newest: (u32, u32),

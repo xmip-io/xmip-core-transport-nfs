@@ -12,7 +12,7 @@ use crate::procedure::Handle;
 pub(super) const ROOT: &[u8] = &[0];
 
 /// The handles given so far, and the name each is now.
-#[derive(Default)]
+#[derive(Debug, Default)]
 pub(super) struct Handles {
     /// The name each handle's number is now.
     names: BTreeMap<u64, String>,

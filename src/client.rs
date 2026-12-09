@@ -24,13 +24,17 @@ use crate::rpc::{self, Call, Reply, Unix};
 
 /// The largest read or write in one call: what every server since
 /// version 3 accepts without being asked through `FSINFO`.
-pub const CHUNK: usize = 65_536;
+pub const CHUNK: usize = COUNT as usize;
+
+/// [`CHUNK`] as the count a `READ` asks for.
+const COUNT: u32 = 65_536;
 
 /// The bytes a listing asks for at once, the whole of any drop directory.
 const LISTING: u32 = 1 << 20;
 
 /// One connection to a server, kept between sends while the server keeps
 /// it open, and the root handle of each export mounted on it.
+#[derive(Debug)]
 pub struct Client {
     reader: BufReader<TcpStream>,
     writer: TcpStream,
@@ -161,8 +165,7 @@ impl Client {
     /// # Errors
     /// Where the server refused.
     pub fn read_at(&mut self, file: &Handle, offset: u64) -> Result<(Vec<u8>, bool)> {
-        let count = u32::try_from(CHUNK).unwrap_or(u32::MAX);
-        let results = self.nfs_call(procedure::READ, procedure::read_args(file, offset, count))?;
+        let results = self.nfs_call(procedure::READ, procedure::read_args(file, offset, COUNT))?;
         procedure::take_read(&results)
     }
 

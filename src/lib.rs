@@ -108,7 +108,7 @@ const LOOPBACK_EXPORT: &str = "/probe";
 const LOOPBACK_FILE: &str = "probe.bin";
 
 #[cfg(feature = "default")]
-#[derive(Clone)]
+#[derive(Clone, Debug)]
 pub struct NfsTransport {
     server: String,
     export: String,
