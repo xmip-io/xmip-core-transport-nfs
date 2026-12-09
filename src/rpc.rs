@@ -75,7 +75,9 @@ impl Call {
         out.u32_be(self.program);
         out.u32_be(self.version);
         out.u32_be(self.procedure);
-        let mut body = Vec::new();
+        // The stamp, the machine's name and its padding, the ids and no
+        // more groups.
+        let mut body = Vec::with_capacity(caller.machine.len().saturating_add(23));
         body.u32_be(0);
         body.string(&caller.machine);
         body.u32_be(caller.uid);
@@ -158,7 +160,12 @@ impl Reply {
     /// The reply message, accepted with an `AUTH_NULL` verifier.
     #[must_use]
     pub fn to_bytes(&self) -> Vec<u8> {
-        let mut out = Vec::new();
+        // Six words before the results, or the two words of a mismatch.
+        let results = match &self.outcome {
+            Outcome::Success(results) => results.len(),
+            _ => 8,
+        };
+        let mut out = Vec::with_capacity(results.saturating_add(24));
         out.u32_be(self.xid);
         out.u32_be(REPLY);
         out.u32_be(MSG_ACCEPTED);

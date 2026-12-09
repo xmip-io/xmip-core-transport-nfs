@@ -68,7 +68,7 @@ pub mod status;
 pub mod xdr;
 
 #[cfg(feature = "default")]
-use std::{net::TcpListener, time::Duration};
+use std::{borrow::Cow, net::TcpListener, time::Duration};
 
 #[cfg(feature = "default")]
 pub use attributes::{Owner, Stamp};
@@ -191,8 +191,8 @@ impl NfsTransport {
     /// Where a target names the server, export and file itself —
     /// `nfs://host:2049/export/name` — or is a name alone on this
     /// transport's export; the empty target, a Send Location's, names the
-    /// export alone.
-    fn resolve<'a>(&'a self, target: &'a str) -> Result<(&'a str, String, &'a str)> {
+    /// export alone. This transport's export is borrowed, not copied.
+    fn resolve<'a>(&'a self, target: &'a str) -> Result<(&'a str, Cow<'a, str>, &'a str)> {
         match Target::under(Self::SCHEMES, target).map(|named| (named.authority(), named.path())) {
             Some((server, path)) => {
                 let (export, name) = path
@@ -201,13 +201,13 @@ impl NfsTransport {
                     .ok_or_else(|| {
                         protocol_error(format!("{target:?} is not nfs://host/export/name"))
                     })?;
-                Ok((server, format!("/{export}"), name))
+                Ok((server, Cow::Owned(format!("/{export}")), name))
             }
             None if target.contains('/') => Err(protocol_error(format!(
                 "{target:?} is not a name on {}",
                 self.export
             ))),
-            None => Ok((&self.server, self.export.clone(), target)),
+            None => Ok((&self.server, Cow::Borrowed(&self.export), target)),
         }
     }
 }
@@ -772,11 +772,11 @@ mod tests {
             far_end
                 .resolve("nfs://h:2049/srv/orders/1.edi")
                 .expect("full"),
-            ("h:2049", "/srv/orders".to_string(), "1.edi")
+            ("h:2049", Cow::from("/srv/orders"), "1.edi")
         );
         assert_eq!(
             far_end.resolve("1.edi").expect("name"),
-            ("127.0.0.1:0", "/orders".to_string(), "1.edi")
+            ("127.0.0.1:0", Cow::from("/orders"), "1.edi")
         );
         assert_matches!(far_end.resolve("nfs://h:2049/only"), Err(_));
     }

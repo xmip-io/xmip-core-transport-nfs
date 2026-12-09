@@ -45,6 +45,15 @@ impl Handle {
         out.opaque(&self.0);
     }
 
+    /// Arguments opening with this handle, room made for `after` bytes
+    /// more: the opaque is its length, its bytes and at most three of
+    /// padding.
+    fn leading(&self, after: usize) -> Vec<u8> {
+        let mut out = Vec::with_capacity(self.0.len().saturating_add(7).saturating_add(after));
+        self.put(&mut out);
+        out
+    }
+
     pub(crate) fn take(reader: &mut Cursor<'_>) -> Result<Self> {
         let bytes = reader.opaque()?;
         if bytes.len() > 64 {
@@ -96,10 +105,21 @@ pub fn put_failure(status: u32, procedure: u32) -> Vec<u8> {
 /// `where` of `CREATE` and each side of `RENAME`.
 #[must_use]
 pub fn dir_args(dir: &Handle, name: &str) -> Vec<u8> {
-    let mut out = Vec::new();
-    dir.put(&mut out);
-    out.string(name);
+    let mut out = Vec::with_capacity(dir_size(dir, name));
+    put_dir(&mut out, dir, name);
     out
+}
+
+/// `diropargs3` onto `out`.
+fn put_dir(out: &mut Vec<u8>, dir: &Handle, name: &str) {
+    dir.put(out);
+    out.string(name);
+}
+
+/// The most `diropargs3` of `dir` and `name` takes: each opaque its length,
+/// its bytes and at most three of padding.
+fn dir_size(dir: &Handle, name: &str) -> usize {
+    dir.0.len().saturating_add(name.len()).saturating_add(14)
 }
 
 /// The directory and name `diropargs3` carry; `CREATE`'s `how` follows
@@ -159,8 +179,7 @@ pub fn take_handle(results: &[u8], procedure: u32) -> Result<(Handle, Option<(St
 /// `READ` arguments.
 #[must_use]
 pub fn read_args(file: &Handle, offset: u64, count: u32) -> Vec<u8> {
-    let mut out = Vec::new();
-    file.put(&mut out);
+    let mut out = file.leading(12);
     out.u64_be(offset);
     out.u32_be(count);
     out
@@ -209,8 +228,8 @@ pub fn take_read(results: &[u8]) -> Result<(Vec<u8>, bool)> {
 /// opaque's own, past `u32` never sent ([`XdrWrite`]).
 #[must_use]
 pub fn write_args(file: &Handle, offset: u64, data: &[u8]) -> Vec<u8> {
-    let mut out = Vec::with_capacity(data.len().saturating_add(32));
-    file.put(&mut out);
+    // The offset, the count, how stable, then the opaque.
+    let mut out = file.leading(data.len().saturating_add(23));
     out.u64_be(offset);
     out.u32_be(u32::try_from(data.len()).unwrap_or(u32::MAX));
     out.u32_be(FILE_SYNC);
@@ -260,8 +279,7 @@ pub fn take_write(results: &[u8]) -> Result<u32> {
 /// `COMMIT` arguments: the whole file.
 #[must_use]
 pub fn commit_args(file: &Handle) -> Vec<u8> {
-    let mut out = Vec::new();
-    file.put(&mut out);
+    let mut out = file.leading(12);
     out.u64_be(0);
     out.u32_be(0);
     out
@@ -299,8 +317,9 @@ pub fn remove_ok() -> Vec<u8> {
 /// `RENAME` arguments: `from` in `dir` renamed to `to` in it.
 #[must_use]
 pub fn rename_args(dir: &Handle, from: &str, to: &str) -> Vec<u8> {
-    let mut out = dir_args(dir, from);
-    out.extend_from_slice(&dir_args(dir, to));
+    let mut out = Vec::with_capacity(dir_size(dir, from).saturating_add(dir_size(dir, to)));
+    put_dir(&mut out, dir, from);
+    put_dir(&mut out, dir, to);
     out
 }
 
@@ -339,8 +358,7 @@ pub fn take_done(results: &[u8], what: &str) -> Result<()> {
 /// `READDIR` arguments from the start, `count` bytes at most.
 #[must_use]
 pub fn readdir_args(dir: &Handle, count: u32) -> Vec<u8> {
-    let mut out = Vec::new();
-    dir.put(&mut out);
+    let mut out = dir.leading(20);
     out.u64_be(0);
     out.fixed(&[0; 8]);
     out.u32_be(count);
