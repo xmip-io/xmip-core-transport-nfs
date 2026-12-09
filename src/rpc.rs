@@ -287,10 +287,6 @@ pub fn read_record(reader: &mut impl Read, max: usize) -> Result<Option<Vec<u8>>
 }
 
 #[cfg(test)]
-#[expect(
-    clippy::indexing_slicing,
-    reason = "a test indexes what it built: a panic there is the test's failure"
-)]
 mod tests {
     use std::assert_matches;
 

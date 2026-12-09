@@ -1,6 +1,9 @@
 #![forbid(unsafe_code)]
 // It reads bytes a Party sent: ONC RPC records and their XDR.
-#![warn(clippy::arithmetic_side_effects, clippy::indexing_slicing)]
+#![cfg_attr(
+    not(test),
+    warn(clippy::arithmetic_side_effects, clippy::indexing_slicing)
+)]
 
 //! Streams that arrive as files on an NFS export. One file is one Stream,
 //! its name kept beside it.
@@ -398,10 +401,6 @@ impl Loopback for NfsTransport {
 }
 
 #[cfg(test)]
-#[expect(
-    clippy::indexing_slicing,
-    reason = "a test indexes what it built: a panic there is the test's failure"
-)]
 mod tests {
     use super::*;
     use std::assert_matches;
