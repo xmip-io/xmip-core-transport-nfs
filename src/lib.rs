@@ -411,14 +411,13 @@ mod tests {
 
     #[test]
     fn nfs_declares_its_settings_and_reads_through_them() {
-        use xcore::settings::Given;
-        assert_eq!(NfsTransport::SETTINGS.problems(), Vec::<String>::new());
-        let text = |name: &str, value: &str| (name.to_string(), Given::Text(value.to_string()));
+        use xcore::settings::{Given, given};
+        NfsTransport::SETTINGS.assert_sound();
         let given = [
-            text("export", "/srv/in"),
+            given("export", "/srv/in"),
             ("delete_after_retrieve".to_string(), Given::Boolean(false)),
             ("uid".to_string(), Given::Integer(1000)),
-            text("timeout", "2s"),
+            given("timeout", "2s"),
         ];
         let built = NfsTransport::open("files:2049", Applies::Receive, &given).expect("built");
         assert_eq!(built.export, "/srv/in");
@@ -470,13 +469,12 @@ mod tests {
     #[test]
     fn each_message_is_written_under_its_own_name_on_the_export() {
         use transport::file_name::received_as;
-        use xcore::settings::Given;
+        use xcore::settings::given;
         let far_end = NfsTransport::new("127.0.0.1:0", "/orders").timing_out_after(secs(2));
         let (listener, address) = far_end.bind().expect("binding");
-        let text = |name: &str, value: &str| (name.to_string(), Given::Text(value.to_string()));
         let given = [
-            text("export", "/orders"),
-            text("name", "order-{message}.edi"),
+            given("export", "/orders"),
+            given("name", "order-{message}.edi"),
         ];
         let location = format!("nfs://{address}");
         let near = NfsTransport::open(&location, Applies::Send, &given)
