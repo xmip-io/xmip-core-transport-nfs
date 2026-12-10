@@ -63,6 +63,8 @@ pub fn take(results: &[u8]) -> Result<Handle> {
 
 #[cfg(test)]
 mod tests {
+    use std::assert_matches;
+
     use super::*;
     use crate::status::ACCES;
 
@@ -76,6 +78,6 @@ mod tests {
         let mut long = Vec::new();
         long.u32_be(OK);
         long.opaque(&[1; 65]);
-        assert!(take(&long).is_err(), "over sixty-four bytes");
+        assert_matches!(take(&long), Err(_), "over sixty-four bytes");
     }
 }

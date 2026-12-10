@@ -4,6 +4,9 @@
 //! absent — and skipped where a server sends them: what a Stream needs is
 //! the bytes, a name and whether the read is at its end, and what a refused
 //! file needs is the stamp a `LOOKUP` answers with ([`crate::attributes`]).
+//! `READDIR`, the listing, is its own (`procedure/listing.rs`).
+
+mod listing;
 
 use transport::error::{Result, protocol_error};
 
@@ -13,6 +16,8 @@ use codec::cursor::Cursor;
 use codec::writer::ByteWriter;
 
 use crate::xdr::{Xdr, XdrWrite};
+
+pub use listing::{readdir_args, readdir_ok, take_readdir, take_readdir_args};
 
 /// `NFSPROC3_NULL`.
 pub const NULL: u32 = 0;
@@ -43,6 +48,15 @@ pub struct Handle(pub Vec<u8>);
 impl Handle {
     pub(crate) fn put(&self, out: &mut Vec<u8>) {
         out.opaque(&self.0);
+    }
+
+    /// Arguments opening with this handle, room made for `after` bytes
+    /// more: the opaque is its length, its bytes and at most three of
+    /// padding.
+    fn leading(&self, after: usize) -> Vec<u8> {
+        let mut out = Vec::with_capacity(self.0.len().saturating_add(7).saturating_add(after));
+        self.put(&mut out);
+        out
     }
 
     pub(crate) fn take(reader: &mut Cursor<'_>) -> Result<Self> {
@@ -96,10 +110,21 @@ pub fn put_failure(status: u32, procedure: u32) -> Vec<u8> {
 /// `where` of `CREATE` and each side of `RENAME`.
 #[must_use]
 pub fn dir_args(dir: &Handle, name: &str) -> Vec<u8> {
-    let mut out = Vec::new();
-    dir.put(&mut out);
-    out.string(name);
+    let mut out = Vec::with_capacity(dir_size(dir, name));
+    put_dir(&mut out, dir, name);
     out
+}
+
+/// `diropargs3` onto `out`.
+fn put_dir(out: &mut Vec<u8>, dir: &Handle, name: &str) {
+    dir.put(out);
+    out.string(name);
+}
+
+/// The most `diropargs3` of `dir` and `name` takes: each opaque its length,
+/// its bytes and at most three of padding.
+fn dir_size(dir: &Handle, name: &str) -> usize {
+    dir.0.len().saturating_add(name.len()).saturating_add(14)
 }
 
 /// The directory and name `diropargs3` carry; `CREATE`'s `how` follows
@@ -159,8 +184,7 @@ pub fn take_handle(results: &[u8], procedure: u32) -> Result<(Handle, Option<(St
 /// `READ` arguments.
 #[must_use]
 pub fn read_args(file: &Handle, offset: u64, count: u32) -> Vec<u8> {
-    let mut out = Vec::new();
-    file.put(&mut out);
+    let mut out = file.leading(12);
     out.u64_be(offset);
     out.u32_be(count);
     out
@@ -180,9 +204,10 @@ pub fn take_read_args(arguments: &[u8]) -> Result<(Handle, u64, u32)> {
 }
 
 /// A successful `READ` result: the bytes, and whether the file ends there.
+/// The count is the opaque's own, past `u32` never sent ([`XdrWrite`]).
 #[must_use]
 pub fn read_ok(data: &[u8], eof: bool) -> Vec<u8> {
-    let mut out = Vec::with_capacity(data.len() + 24);
+    let mut out = Vec::with_capacity(data.len().saturating_add(24));
     out.u32_be(OK);
     put_no_attributes(&mut out);
     out.u32_be(u32::try_from(data.len()).unwrap_or(u32::MAX));
@@ -204,11 +229,12 @@ pub fn take_read(results: &[u8]) -> Result<(Vec<u8>, bool)> {
     Ok((reader.opaque()?.to_vec(), eof))
 }
 
-/// `WRITE` arguments: `data` at `offset`, `FILE_SYNC`.
+/// `WRITE` arguments: `data` at `offset`, `FILE_SYNC`. The count is the
+/// opaque's own, past `u32` never sent ([`XdrWrite`]).
 #[must_use]
 pub fn write_args(file: &Handle, offset: u64, data: &[u8]) -> Vec<u8> {
-    let mut out = Vec::with_capacity(data.len() + 32);
-    file.put(&mut out);
+    // The offset, the count, how stable, then the opaque.
+    let mut out = file.leading(data.len().saturating_add(23));
     out.u64_be(offset);
     out.u32_be(u32::try_from(data.len()).unwrap_or(u32::MAX));
     out.u32_be(FILE_SYNC);
@@ -216,17 +242,18 @@ pub fn write_args(file: &Handle, offset: u64, data: &[u8]) -> Vec<u8> {
     out
 }
 
-/// The file, offset and bytes a `WRITE` carries.
+/// The file, offset and bytes a `WRITE` carries, the bytes borrowed from
+/// `arguments`.
 ///
 /// # Errors
 /// Where the arguments are cut short.
-pub fn take_write_args(arguments: &[u8]) -> Result<(Handle, u64, Vec<u8>)> {
+pub fn take_write_args(arguments: &[u8]) -> Result<(Handle, u64, &[u8])> {
     let mut reader = Cursor::new(arguments);
     let file = Handle::take(&mut reader)?;
     let offset = reader.u64_be()?;
-    reader.u32_be()?;
-    reader.u32_be()?;
-    Ok((file, offset, reader.opaque()?.to_vec()))
+    // The count, which the opaque says again, and how stable the write is.
+    reader.skip(8)?;
+    Ok((file, offset, reader.opaque()?))
 }
 
 /// A successful `WRITE` result: `count` bytes, `FILE_SYNC`, this server's
@@ -257,8 +284,7 @@ pub fn take_write(results: &[u8]) -> Result<u32> {
 /// `COMMIT` arguments: the whole file.
 #[must_use]
 pub fn commit_args(file: &Handle) -> Vec<u8> {
-    let mut out = Vec::new();
-    file.put(&mut out);
+    let mut out = file.leading(12);
     out.u64_be(0);
     out.u32_be(0);
     out
@@ -296,8 +322,9 @@ pub fn remove_ok() -> Vec<u8> {
 /// `RENAME` arguments: `from` in `dir` renamed to `to` in it.
 #[must_use]
 pub fn rename_args(dir: &Handle, from: &str, to: &str) -> Vec<u8> {
-    let mut out = dir_args(dir, from);
-    out.extend_from_slice(&dir_args(dir, to));
+    let mut out = Vec::with_capacity(dir_size(dir, from).saturating_add(dir_size(dir, to)));
+    put_dir(&mut out, dir, from);
+    put_dir(&mut out, dir, to);
     out
 }
 
@@ -333,69 +360,10 @@ pub fn take_done(results: &[u8], what: &str) -> Result<()> {
     expect_ok(&mut Cursor::new(results), what)
 }
 
-/// `READDIR` arguments from the start, `count` bytes at most.
-#[must_use]
-pub fn readdir_args(dir: &Handle, count: u32) -> Vec<u8> {
-    let mut out = Vec::new();
-    dir.put(&mut out);
-    out.u64_be(0);
-    out.fixed(&[0; 8]);
-    out.u32_be(count);
-    out
-}
-
-/// The directory a `READDIR` lists.
-///
-/// # Errors
-/// Where the arguments are cut short.
-pub fn take_readdir_args(arguments: &[u8]) -> Result<Handle> {
-    Handle::take(&mut Cursor::new(arguments))
-}
-
-/// A successful `READDIR` result listing every name, the whole directory.
-#[must_use]
-pub fn readdir_ok(names: &[String]) -> Vec<u8> {
-    let mut out = Vec::new();
-    out.u32_be(OK);
-    put_no_attributes(&mut out);
-    out.fixed(&[0; 8]);
-    for (index, name) in names.iter().enumerate() {
-        out.bool(true);
-        out.u64_be(index as u64 + 2);
-        out.string(name);
-        out.u64_be(index as u64 + 1);
-    }
-    out.bool(false);
-    out.bool(true);
-    out
-}
-
-/// The names a `READDIR` result carries, `.` and `..` left out.
-///
-/// # Errors
-/// Where the listing failed, or did not reach the end of the directory.
-pub fn take_readdir(results: &[u8]) -> Result<Vec<String>> {
-    let mut reader = Cursor::new(results);
-    expect_ok(&mut reader, "listing")?;
-    skip_attributes(&mut reader)?;
-    reader.fixed(8)?;
-    let mut names = Vec::new();
-    while reader.bool()? {
-        reader.u64_be()?;
-        let name = reader.string()?;
-        reader.u64_be()?;
-        if name != "." && name != ".." {
-            names.push(name);
-        }
-    }
-    if !reader.bool()? {
-        return Err(protocol_error("a directory longer than one listing"));
-    }
-    Ok(names)
-}
-
 #[cfg(test)]
 mod tests {
+    use std::assert_matches;
+
     use super::*;
     use crate::status::{JUKEBOX, NOENT, STALE};
 
@@ -439,7 +407,7 @@ mod tests {
         );
         assert_eq!(
             take_write_args(&write_args(&file, 4, b"xy")).expect("write"),
-            (file.clone(), 4, b"xy".to_vec())
+            (file.clone(), 4, &b"xy"[..])
         );
         assert_eq!(take_write(&write_ok(2, [7; 8])).expect("count"), 2);
         assert_eq!(take_commit_args(&commit_args(&file)).expect("commit"), file);
@@ -449,9 +417,8 @@ mod tests {
             take_readdir_args(&readdir_args(&dir, 4096)).expect("dir"),
             dir
         );
-        let names = vec![".".to_string(), "b".to_string(), "a".to_string()];
         assert_eq!(
-            take_readdir(&readdir_ok(&names)).expect("names"),
+            take_readdir(&readdir_ok([".", "b", "a"])).expect("names"),
             ["b", "a"]
         );
     }
@@ -466,8 +433,9 @@ mod tests {
                 .expect_err("later")
                 .retryable
         );
-        assert!(
-            take_handle(&[0, 0, 0, 0, 0, 0, 0, 0], CREATE).is_err(),
+        assert_matches!(
+            take_handle(&[0, 0, 0, 0, 0, 0, 0, 0], CREATE),
+            Err(_),
             "no handle"
         );
         assert_eq!(put_failure(STALE, READ).len(), 8);

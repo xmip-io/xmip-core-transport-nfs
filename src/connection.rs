@@ -16,7 +16,7 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use xcore::lock::Locked;
 
 use transport::body::chunked;
-use transport::error::Result;
+use transport::error::{Result, protocol_error};
 use transport::pool::Pooled;
 use transport::{Acknowledgement, Arrived, Refused, Verdict};
 
@@ -26,7 +26,7 @@ use crate::procedure::Handle;
 
 /// A connection to one server, its exports mounted once, kept by the pool
 /// and shared with the arrivals of the receive that listed on it.
-#[derive(Clone)]
+#[derive(Clone, Debug)]
 pub struct Connection(Arc<Mutex<Client>>);
 
 impl Connection {
@@ -119,7 +119,9 @@ impl ExportFile {
             None => self.file.insert(client.lookup(&self.root, &self.name)?),
         };
         let (chunk, eof) = client.read_at(file, self.offset)?;
-        self.offset += chunk.len() as u64;
+        drop(client);
+        self.offset = (self.offset.checked_add(chunk.len() as u64))
+            .ok_or_else(|| protocol_error("a file past what an offset says"))?;
         self.ended = eof || chunk.is_empty();
         Ok(Some(chunk))
     }

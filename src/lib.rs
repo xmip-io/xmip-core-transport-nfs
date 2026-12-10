@@ -1,4 +1,9 @@
 #![forbid(unsafe_code)]
+// It reads bytes a Party sent: ONC RPC records and their XDR.
+#![cfg_attr(
+    not(test),
+    warn(clippy::arithmetic_side_effects, clippy::indexing_slicing)
+)]
 
 //! Streams that arrive as files on an NFS export. One file is one Stream,
 //! its name kept beside it.
@@ -9,9 +14,9 @@
 //! ONC RPC on TCP (RFC 1813, RFC 5531) — the mount program for the root
 //! handle, then `CREATE`, `WRITE`, `COMMIT` and `RENAME` to put a Stream on
 //! the export, `READDIR`, `LOOKUP`, `READ` and `REMOVE` to take what is
-//! there, with `AUTH_UNIX` credentials. A Receive Location mounts, lists
-//! and hands each file back unread, read a `READ` at a time as the runtime
-//! asks and removed only when its receive cycle accepted it
+//! there, each call naming its caller in `AUTH_UNIX`. A Receive Location
+//! mounts, lists and hands each file back unread, read a `READ` at a time
+//! as the runtime asks and removed only when its receive cycle accepted it
 //! ([`connection`]); a refused file is left where it lies and not received
 //! again while the length and modification time a `LOOKUP` gives it are
 //! unchanged; a file a send is still writing is passed over. A Send
@@ -48,6 +53,8 @@ pub mod connection;
 #[cfg(feature = "declaration")]
 pub mod declaration;
 #[cfg(feature = "default")]
+mod loopback;
+#[cfg(feature = "default")]
 pub mod mount;
 #[cfg(feature = "default")]
 pub mod placing;
@@ -63,7 +70,7 @@ pub mod status;
 pub mod xdr;
 
 #[cfg(feature = "default")]
-use std::{net::TcpListener, time::Duration};
+use std::{borrow::Cow, net::TcpListener, time::Duration};
 
 #[cfg(feature = "default")]
 pub use attributes::{Owner, Stamp};
@@ -88,27 +95,17 @@ use transport::error::{Result, protocol_error};
 #[cfg(feature = "default")]
 use transport::file_name::Naming;
 #[cfg(feature = "default")]
-use transport::listening::{Accepting, Listening};
-#[cfg(feature = "default")]
-use transport::loopback::{FarEnd, LOOPBACK_TIMEOUT, Loopback};
-#[cfg(feature = "default")]
-use transport::{ArrivalIdentity, arrival_identity::file_owner, socket, taken::Taken};
-#[cfg(feature = "default")]
 use transport::{
     Arrived, Configured, Directions, NoNativeClaim, NodeStart, Pool, Refused, ResourceClaim,
     Transport,
 };
 #[cfg(feature = "default")]
+use transport::{arrival_identity::file_owner, socket};
+#[cfg(feature = "default")]
 use xcore::settings::{Read, Settings};
 
-/// The export the loopback pair agrees on, and the one file put on it.
 #[cfg(feature = "default")]
-const LOOPBACK_EXPORT: &str = "/probe";
-#[cfg(feature = "default")]
-const LOOPBACK_FILE: &str = "probe.bin";
-
-#[cfg(feature = "default")]
-#[derive(Clone)]
+#[derive(Clone, Debug)]
 pub struct NfsTransport {
     server: String,
     export: String,
@@ -117,7 +114,8 @@ pub struct NfsTransport {
     /// Who a send's file beside its target names: the node once it is
     /// given one ([`Configured::on_node`]), this process before.
     claimant: Claimant,
-    credentials: Unix,
+    /// Who each call says it comes from, in `AUTH_UNIX`.
+    caller: Unix,
     delete_after_retrieve: bool,
     timeout: Option<Duration>,
     /// The connections a send writes on and a receive reads on, each export
@@ -141,7 +139,7 @@ impl NfsTransport {
             export: export.into(),
             naming: Naming::default(),
             claimant: Claimant::process(),
-            credentials: Unix::default(),
+            caller: Unix::default(),
             delete_after_retrieve: DELETE_AFTER_RETRIEVE,
             timeout: None,
             writers: Pool::new(),
@@ -149,10 +147,10 @@ impl NfsTransport {
         }
     }
 
-    /// Present these `AUTH_UNIX` credentials.
+    /// Say each call comes from `caller`, in `AUTH_UNIX`.
     #[must_use]
-    pub fn presenting(mut self, credentials: Unix) -> Self {
-        self.credentials = credentials;
+    pub fn presenting(mut self, caller: Unix) -> Self {
+        self.caller = caller;
         self
     }
 
@@ -168,7 +166,7 @@ impl NfsTransport {
     /// # Errors
     /// Where the server could not be reached.
     pub fn connect(&self) -> Result<Client> {
-        Client::connect(&self.server, self.credentials.clone(), self.timeout)
+        Client::connect(&self.server, self.caller.clone(), self.timeout)
     }
 
     /// Bind as the far end clients connect to, and report the address.
@@ -191,8 +189,8 @@ impl NfsTransport {
     /// Where a target names the server, export and file itself —
     /// `nfs://host:2049/export/name` — or is a name alone on this
     /// transport's export; the empty target, a Send Location's, names the
-    /// export alone.
-    fn resolve<'a>(&'a self, target: &'a str) -> Result<(&'a str, String, &'a str)> {
+    /// export alone. This transport's export is borrowed, not copied.
+    fn resolve<'a>(&'a self, target: &'a str) -> Result<(&'a str, Cow<'a, str>, &'a str)> {
         match Target::under(Self::SCHEMES, target).map(|named| (named.authority(), named.path())) {
             Some((server, path)) => {
                 let (export, name) = path
@@ -201,13 +199,13 @@ impl NfsTransport {
                     .ok_or_else(|| {
                         protocol_error(format!("{target:?} is not nfs://host/export/name"))
                     })?;
-                Ok((server, format!("/{export}"), name))
+                Ok((server, Cow::Owned(format!("/{export}")), name))
             }
             None if target.contains('/') => Err(protocol_error(format!(
                 "{target:?} is not a name on {}",
                 self.export
             ))),
-            None => Ok((&self.server, self.export.clone(), target)),
+            None => Ok((&self.server, Cow::Borrowed(&self.export), target)),
         }
     }
 }
@@ -298,7 +296,7 @@ impl Transport for NfsTransport {
             .placed(&outgoing, path, "", &format!("{server}{export}"))?;
         self.writers.exchange(
             server,
-            || Client::connect(server, self.credentials.clone(), self.timeout).map(Connection::new),
+            || Client::connect(server, self.caller.clone(), self.timeout).map(Connection::new),
             |connection| {
                 connection.with(|client| client.place(&export, &self.claimant, &name, &outgoing))
             },
@@ -332,18 +330,19 @@ impl Configured for NfsTransport {
     fn configured(address: &str, settings: &Read) -> Result<Self> {
         let id = |name: &str, fallback: u32| {
             settings.optional_integer(name).map_or(Ok(fallback), |id| {
-                u32::try_from(id).map_err(|_| protocol_error(format!("{name} {id} is not 32 bits")))
+                u32::try_from(id)
+                    .map_err(|e| protocol_error(format!("{name} {id} is not 32 bits: {e}")))
             })
         };
         let unix = Unix::default();
-        let credentials = Unix {
+        let caller = Unix {
             machine: settings
                 .optional_text("machine")
                 .map_or(unix.machine, str::to_string),
             uid: id("uid", unix.uid)?,
             gid: id("gid", unix.gid)?,
         };
-        let mut transport = Self::new(address, settings.text("export")).presenting(credentials);
+        let mut transport = Self::new(address, settings.text("export")).presenting(caller);
         if settings.optional_boolean("delete_after_retrieve") == Some(false) {
             transport = transport.leaving_files();
         }
@@ -359,50 +358,14 @@ impl Configured for NfsTransport {
     }
 }
 
-#[cfg(feature = "default")]
-impl NfsTransport {
-    /// Both ends on this machine: an ephemeral local port, one export,
-    /// the loopback timeout on every read.
-    #[must_use]
-    pub fn loopback() -> Self {
-        Self::new("127.0.0.1:0", LOOPBACK_EXPORT).timing_out_after(LOOPBACK_TIMEOUT)
-    }
-}
-
-#[cfg(feature = "default")]
-impl Accepting for NfsTransport {
-    fn take_one(self, listener: &TcpListener) -> Result<Taken> {
-        // The client keeps its connection, and its mount, for the next file.
-        self.accept_one(listener)?
-            .next_store()?
-            .ok_or_else(|| protocol_error("the client closed without committing"))
-    }
-}
-
-#[cfg(feature = "default")]
-impl Loopback for NfsTransport {
-    fn arrival_identity(&self) -> ArrivalIdentity {
-        ArrivalIdentity::Unnamed(
-            "a file names no sender: its owner and mode, as the share says, travel beside it",
-        )
-    }
-
-    fn far_end(&self) -> Result<Box<dyn FarEnd>> {
-        Ok(Box::new(Listening::new(self.clone(), self.bind()?)))
-    }
-
-    fn send_to(&self, address: &str, payload: &[u8]) -> Result<()> {
-        Self::new(address, &self.export)
-            .timing_out_after(LOOPBACK_TIMEOUT)
-            .send(LOOPBACK_FILE, payload)
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::assert_matches;
     use std::collections::BTreeMap;
+    use transport::loopback::Loopback;
     use transport::payload::edge_payloads;
+    use transport::taken::Taken;
     use xcore::settings::Applies;
 
     fn secs(n: u64) -> Duration {
@@ -422,9 +385,9 @@ mod tests {
         let built = NfsTransport::open("files:2049", Applies::Receive, &given).expect("built");
         assert_eq!(built.export, "/srv/in");
         assert!(!built.delete_after_retrieve);
-        assert_eq!(built.credentials.uid, 1000);
-        assert_eq!(built.credentials.gid, 0);
-        assert_eq!(built.credentials.machine, Unix::default().machine);
+        assert_eq!(built.caller.uid, 1000);
+        assert_eq!(built.caller.gid, 0);
+        assert_eq!(built.caller.machine, Unix::default().machine);
         assert_eq!(built.timeout, Some(secs(2)));
         let Err(refused) = NfsTransport::open("files:2049", Applies::Send, &given[2..]) else {
             panic!("export is required");
@@ -453,9 +416,9 @@ mod tests {
     #[test]
     fn the_loopback_returns_the_edge_payloads_whole() {
         let pair = NfsTransport::loopback();
-        assert!(pair.ceiling().is_none());
+        assert_matches!(pair.ceiling(), None);
         for (name, payload) in edge_payloads() {
-            assert!(pair.refuses(&payload).is_none(), "{name}");
+            assert_matches!(pair.refuses(&payload), None, "{name}");
             let arrived = pair.round(&payload).expect(name);
             assert_eq!(arrived.bytes, payload, "{name}");
         }
@@ -767,13 +730,13 @@ mod tests {
             far_end
                 .resolve("nfs://h:2049/srv/orders/1.edi")
                 .expect("full"),
-            ("h:2049", "/srv/orders".to_string(), "1.edi")
+            ("h:2049", Cow::from("/srv/orders"), "1.edi")
         );
         assert_eq!(
             far_end.resolve("1.edi").expect("name"),
-            ("127.0.0.1:0", "/orders".to_string(), "1.edi")
+            ("127.0.0.1:0", Cow::from("/orders"), "1.edi")
         );
-        assert!(far_end.resolve("nfs://h:2049/only").is_err());
+        assert_matches!(far_end.resolve("nfs://h:2049/only"), Err(_));
     }
 
     #[test]
@@ -795,7 +758,7 @@ mod tests {
                     program,
                     version,
                     procedure,
-                    credentials: None,
+                    caller: None,
                     arguments: Vec::new(),
                 };
                 rpc::write_record(&mut writer, &call.to_bytes(&Unix::default())).expect("call");

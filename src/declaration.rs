@@ -39,23 +39,24 @@ pub const SETTINGS: &Settings = &Settings {
             name: "machine",
             kind: Kind::Text,
             presence: Presence::Optional,
-            meaning: "The machine name the AUTH_UNIX credentials present; Xmip's own \
-                      when left out.",
+            meaning: "The machine name each call says it comes from, in AUTH_UNIX; \
+                      Xmip's own when left out.",
             applies: Applies::Both,
         },
         Setting {
             name: "uid",
             kind: ID,
             presence: Presence::Optional,
-            meaning: "The user id the AUTH_UNIX credentials present; root when left out.",
+            meaning: "The user id each call says it comes from, in AUTH_UNIX; root when \
+                      left out.",
             applies: Applies::Both,
         },
         Setting {
             name: "gid",
             kind: ID,
             presence: Presence::Optional,
-            meaning: "The group id the AUTH_UNIX credentials present; root's when left \
-                      out.",
+            meaning: "The group id each call says it comes from, in AUTH_UNIX; root's \
+                      when left out.",
             applies: Applies::Both,
         },
         transport::configured::timeout(

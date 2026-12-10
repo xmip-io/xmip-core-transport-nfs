@@ -10,7 +10,7 @@
 //! under the name it was written and committed as (`crate::placing`;
 //! ADR-0024, amendment 2026-12-05). A file is served back to reads and
 //! listings until it is removed; a `LOOKUP` answers with its length and
-//! when it was last written. Credentials are taken as they come.
+//! when it was last written. Who a caller says it is is taken as it comes.
 
 use std::collections::BTreeMap;
 use std::io::BufReader;
@@ -24,7 +24,7 @@ use transport::socket;
 use transport::taken::Taken;
 
 use crate::attributes::{Stamp, Written};
-use crate::client::CHUNK;
+use crate::client::RECORD;
 use crate::mount;
 use crate::procedure::{self, Handle};
 use crate::rpc::{self, Call, Outcome, Reply};
@@ -56,6 +56,8 @@ pub enum Event {
     Unmounted,
 }
 
+/// One client's connection to the export kept in memory.
+#[derive(Debug)]
 pub struct Session {
     reader: BufReader<TcpStream>,
     writer: TcpStream,
@@ -121,7 +123,7 @@ impl Session {
     /// Where the connection broke, or nothing arrived before the timeout.
     pub fn next_event(&mut self) -> Result<Option<Event>> {
         loop {
-            let Some(record) = rpc::read_record(&mut self.reader, MAX_BODY + CHUNK)? else {
+            let Some(record) = rpc::read_record(&mut self.reader, RECORD)? else {
                 return Ok(None);
             };
             let call = Call::from_bytes(&record)?;
@@ -149,12 +151,14 @@ impl Session {
         match served {
             Ok(Some((results, event))) => (Outcome::Success(results), event),
             Ok(None) => (Outcome::ProcedureUnavailable, None),
+            // Arguments that could not be read: RPC's answer is
+            // `GARBAGE_ARGS`, which carries nothing more.
             Err(_) => (Outcome::GarbageArguments, None),
         }
     }
 
     /// The mount program: the export's path, or an errno.
-    fn mount(&mut self, call: &Call) -> Result<Option<(Vec<u8>, Option<Event>)>> {
+    fn mount(&self, call: &Call) -> Result<Option<(Vec<u8>, Option<Event>)>> {
         let path = mount::take_args(&call.arguments)?;
         Ok(match call.procedure {
             procedure::NULL => Some((Vec::new(), None)),
@@ -202,7 +206,7 @@ impl Session {
             }
             procedure::WRITE => {
                 let (file, offset, data) = procedure::take_write_args(arguments)?;
-                self.write(&file, offset, &data)
+                self.write(&file, offset, data)
             }
             procedure::COMMIT => {
                 let file = procedure::take_commit_args(arguments)?;
@@ -214,8 +218,8 @@ impl Session {
             }
             procedure::READDIR => {
                 procedure::take_readdir_args(arguments)?;
-                let names: Vec<String> = self.files.keys().cloned().collect();
-                (procedure::readdir_ok(&names), Some(Event::Listed))
+                let names = self.files.keys().map(String::as_str);
+                (procedure::readdir_ok(names), Some(Event::Listed))
             }
             procedure::RENAME => {
                 let (from, to) = procedure::take_rename_args(arguments)?;
@@ -248,15 +252,18 @@ impl Session {
             );
         };
         let start = usize::try_from(offset).unwrap_or(usize::MAX);
-        if start.saturating_add(data.len()) > MAX_BODY {
-            return (procedure::put_failure(27, procedure::WRITE), None);
+        // Past what is held in memory, or more than a count says: too big.
+        let end = start.checked_add(data.len()).filter(|end| *end <= MAX_BODY);
+        let (Some(end), Ok(count)) = (end, u32::try_from(data.len())) else {
+            return (procedure::put_failure(status::FBIG, procedure::WRITE), None);
+        };
+        if bytes.len() < end {
+            bytes.resize(end, 0);
         }
-        if bytes.len() < start + data.len() {
-            bytes.resize(start + data.len(), 0);
+        if let Some(region) = bytes.get_mut(start..end) {
+            region.copy_from_slice(data);
         }
-        bytes[start..start + data.len()].copy_from_slice(data);
         self.written.touch(&name);
-        let count = u32::try_from(data.len()).unwrap_or(u32::MAX);
         (
             procedure::write_ok(count, VERIFIER),
             Some(Event::Written(name, offset, data.len())),
@@ -308,7 +315,7 @@ impl Session {
         let end = start.saturating_add(count as usize).min(bytes.len());
         let eof = end == bytes.len();
         (
-            procedure::read_ok(&bytes[start..end], eof),
+            procedure::read_ok(bytes.get(start..end).unwrap_or_default(), eof),
             Some(Event::Read(name)),
         )
     }

@@ -70,12 +70,13 @@ pub fn take(reader: &mut Cursor<'_>) -> Result<Option<(Stamp, Owner)>> {
         return Ok(None);
     }
     let mut fattr = Cursor::new(reader.fixed(FATTR3)?);
-    fattr.take(4)?;
+    // The type, then the mode; the links, then the owner and group.
+    fattr.skip(4)?;
     let mode = fattr.u32_be()?;
-    fattr.take(4)?;
+    fattr.skip(4)?;
     let (uid, gid) = (fattr.u32_be()?, fattr.u32_be()?);
     let length = fattr.u64_be()?;
-    fattr.take(MTIME - SIZE - 8)?;
+    fattr.skip(MTIME - SIZE - 8)?;
     let modified = (fattr.u32_be()?, fattr.u32_be()?);
     Ok(Some((Stamp { length, modified }, Owner { mode, uid, gid })))
 }
@@ -83,7 +84,7 @@ pub fn take(reader: &mut Cursor<'_>) -> Result<Option<(Stamp, Owner)>> {
 /// When each file on a far end's export was last written, each write
 /// after the one before it, so a file written again lists as changed
 /// however soon.
-#[derive(Default)]
+#[derive(Debug, Default)]
 pub struct Written {
     at: BTreeMap<String, (u32, u32)>,
     newest: (u32, u32),
@@ -99,7 +100,8 @@ impl Written {
         );
         let after = match self.newest {
             (seconds, 999_999_999) => (seconds.saturating_add(1), 0),
-            (seconds, nanoseconds) => (seconds, nanoseconds + 1),
+            // Under a second's nanoseconds, so one more is still one.
+            (seconds, nanoseconds) => (seconds, nanoseconds.saturating_add(1)),
         };
         self.newest = now.max(after);
         self.at.insert(name.to_string(), self.newest);

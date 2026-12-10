@@ -12,7 +12,7 @@ use crate::procedure::Handle;
 pub(super) const ROOT: &[u8] = &[0];
 
 /// The handles given so far, and the name each is now.
-#[derive(Default)]
+#[derive(Debug, Default)]
 pub(super) struct Handles {
     /// The name each handle's number is now.
     names: BTreeMap<u64, String>,
@@ -28,7 +28,8 @@ impl Handles {
         let number = if let Some(number) = self.numbers.get(name) {
             *number
         } else {
-            self.last += 1;
+            // One session never gives 2^64 handles.
+            self.last = self.last.wrapping_add(1);
             self.numbers.insert(name.to_string(), self.last);
             self.names.insert(self.last, name.to_string());
             self.last
@@ -42,7 +43,7 @@ impl Handles {
         if handle.0 == ROOT {
             return Some(String::new());
         }
-        let number = u64::from_be_bytes(handle.0.as_slice().try_into().ok()?);
+        let number = u64::from_be_bytes(*handle.0.as_slice().as_array()?);
         self.names.get(&number).cloned()
     }
 

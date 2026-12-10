@@ -70,12 +70,18 @@ impl Placing for Beside<'_, '_, '_, '_> {
     }
 
     fn discard(&mut self, written: &str) {
+        #[expect(
+            clippy::let_underscore_must_use,
+            reason = "the send already failed and says so; a file the remove leaves stays \
+                      under the mark, open problem 299"
+        )]
         let _ = self.client.remove(self.root, written);
     }
 }
 
 #[cfg(test)]
 mod tests {
+    use std::assert_matches;
     use std::collections::BTreeMap;
     use std::time::Duration;
 
@@ -101,7 +107,7 @@ mod tests {
         let far_end = NfsTransport::new("127.0.0.1:0", "/orders").timing_out_after(secs(2));
         let (listener, address) = far_end.bind().expect("binding");
         let near = NfsTransport::new(address, "/orders").timing_out_after(secs(2));
-        assert!(near.holds_back().is_some());
+        assert_matches!(near.holds_back(), Some(_));
         let sender = std::thread::spawn(move || {
             near.send("1.edi", b"UNB new")?;
             let short = Outgoing::new(100_000, || Ok(Box::new(&b"UNB"[..])));
